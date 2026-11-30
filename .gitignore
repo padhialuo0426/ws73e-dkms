@@ -1,0 +1,26 @@
+# Local test output
+/logs/
+*.log
+__pycache__/
+
+# External kernel module build products
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+
+# makepkg output and downloaded SDK archives
+/pkg/
+/src/
+*.pkg.tar.*
+/ws73_sdk_linux_*.tar.gz
+/nl_ws73-master.zip
+
+# Local board builds and earlier test setups
+/aipro-5.10.0+/
+/rpi4b-6.18.50/
+/test/legacy-local/

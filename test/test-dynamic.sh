@@ -16,7 +16,7 @@ done
 
 if [[ ${1:-} == --try-module ]]; then
     stage=$(mktemp -d)
-    install -m600 dynamic/ws73e.ko "$stage/ws73e.ko"
+    install -m600 ../ws73e.ko "$stage/ws73e.ko"
     "/usr/lib/modules/$(uname -r)/build/scripts/sign-file" sha256 \
         /var/lib/dkms/mok.key /var/lib/dkms/mok.pub "$stage/ws73e.ko"
     for module in ws73e sle_soc_ws73e1 ble_soc_ws73e1 plat_soc_ws73e1 sle_soc ble_soc plat_soc; do
