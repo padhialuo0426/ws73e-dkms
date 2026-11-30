@@ -1,0 +1,90 @@
+--- a/ws73e-main.c
++++ b/ws73e-main.c
+@@ -8,7 +8,12 @@
+ #include <linux/module.h>
+ #include <linux/poll.h>
+ #include <linux/skbuff.h>
++#include <linux/version.h>
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
++#include <asm/unaligned.h>
++#else
+ #include <linux/unaligned.h>
++#endif
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+ 
+@@ -259,6 +264,30 @@
+ 	return ret;
+ }
+ 
++static void ws73e_limit_hci_features(struct sk_buff *skb)
++{
++	const size_t header = HCI_EVENT_HDR_SIZE + sizeof(struct hci_ev_cmd_complete);
++	u8 *payload = skb->data + header;
++	u16 opcode;
++
++	if (skb->len <= header || skb->data[0] != HCI_EV_CMD_COMPLETE || payload[0])
++		return;
++	opcode = get_unaligned_le16(skb->data + HCI_EVENT_HDR_SIZE + 1);
++	if (opcode == HCI_OP_LE_READ_LOCAL_FEATURES &&
++	    skb->len == header + sizeof(struct hci_rp_le_read_local_features)) {
++		struct hci_rp_le_read_local_features *features = (void *)payload;
++
++		/* Periodic advertising is byte 1 bit 5 in the LE feature response. */
++		features->features[1] &= ~(HCI_LE_EXT_ADV | BIT(5));
++	} else if (opcode == HCI_OP_READ_LOCAL_COMMANDS &&
++		   skb->len == header + sizeof(struct hci_rp_read_local_commands)) {
++		struct hci_rp_read_local_commands *commands = (void *)payload;
++
++		/* Older HCI cores choose extended scanning and initiating from these bits. */
++		commands->commands[37] &= ~GENMASK(7, 5);
++	}
++}
++
+ static void ws73e_rx_hci(struct ws73e *ws, const u8 *data, size_t len)
+ {
+ 	struct hci_dev *hdev = READ_ONCE(ws->hdev);
+@@ -290,12 +319,8 @@
+ 		return;
+ 	skb_put_data(skb, data, len);
+ 	hci_skb_pkt_type(skb) = type;
+-	/* SDK firmware advertises extended advertising but rejects 0x2035. */
+-	if (type == HCI_EVENT_PKT && len == HCI_EVENT_HDR_SIZE + 3 + 9 &&
+-	    data[0] == HCI_EV_CMD_COMPLETE &&
+-	    get_unaligned_le16(data + HCI_EVENT_HDR_SIZE + 1) == HCI_OP_LE_READ_LOCAL_FEATURES &&
+-	    data[HCI_EVENT_HDR_SIZE + 3] == 0)
+-		skb->data[HCI_EVENT_HDR_SIZE + 5] &= ~(HCI_LE_EXT_ADV | HCI_LE_PERIODIC_ADV);
++	if (type == HCI_EVENT_PKT)
++		ws73e_limit_hci_features(skb);
+ 	hdev->stat.byte_rx += len;
+ 	hci_recv_frame(hdev, skb);
+ }
+@@ -442,9 +467,16 @@
+ static int ws73e_hci_setup(struct hci_dev *hdev)
+ {
+ 	struct ws73e *ws = hci_get_drvdata(hdev);
++	struct sk_buff *rsp;
++	int ret;
+ 
+-	return __hci_cmd_sync_status(hdev, 0xfc32, sizeof(ws->address),
+-				     &ws->address, HCI_INIT_TIMEOUT);
++	rsp = __hci_cmd_sync(hdev, 0xfc32, sizeof(ws->address),
++			     &ws->address, HCI_INIT_TIMEOUT);
++	if (IS_ERR(rsp))
++		return PTR_ERR(rsp);
++	ret = rsp->len && rsp->data[0] ? -EIO : 0;
++	kfree_skb(rsp);
++	return ret;
+ }
+ 
+ static int ws73e_sle_open(struct inode *inode, struct file *file)
+@@ -629,9 +661,6 @@
+ 	hdev->setup = ws73e_hci_setup;
+ 	hdev->send = ws73e_hci_send;
+ 	hci_set_drvdata(hdev, ws);
+-	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
+-	/* Firmware rejects Extended Create Connection after legacy scan. */
+-	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
+ 	SET_HCIDEV_DEV(hdev, &ws->intf->dev);
+ 	WRITE_ONCE(ws->hdev, hdev);
+ 	ret = hci_register_dev(hdev);

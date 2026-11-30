@@ -1,0 +1,35 @@
+pkgname=ws73e-dkms
+pkgver=1.10.113
+pkgrel=6
+pkgdesc='Hot-plug USB driver for HiSilicon WS73E BLE and NearLink SLE'
+arch=('x86_64')
+url='https://docs.ai-thinker.com/ai-ws1/'
+license=('GPL-2.0-only' 'LicenseRef-WS73-firmware')
+depends=('dkms')
+optdepends=('bluez-utils: Bluetooth controller management and scanning')
+options=('!strip')
+_sdk="ws73_sdk_linux_WS73_${pkgver}.tar.gz"
+source=("https://aithinker-static.oss-cn-shenzhen.aliyuncs.com/docs/Public%20Document%20Center/NearLink/ai-ws1/Support/${_sdk}"
+        Makefile dkms.conf build.sh ws73e.h ws73e-main.c ws73e-boot.c)
+noextract=("$_sdk")
+sha256sums=('39431718b3ab77cc26ca553acca401b97f71b47ea7c3417ebed19899f979a6d1'
+            '0cb7e6703866f546c8b67c204adc722f6d2d52ba2b3296e76d3fa9c4f7d49a63'
+            '32df5a5085ff0d671d5c48c65dd2b3815ced946edff359cb0a726fd8dcfa64e5'
+            '20c629dea4006f17cb00b3c87832b255403e0e171ea0539cfe92b5f0054964eb'
+            'e0c5f8a06b1dc13ad4e520cd1779584c6e33aca5b8fd6d2d78b2b2826207af15'
+            'becb032e051dc91057b2b547b7c9b42fabe9ab9f0c83d5e8e38eff72c6ecdf71'
+            '462d64956070f0ce4c8c531546b4dcf7ca03fcffc4e5139ad17aa2ff4e2ebc44')
+
+package() {
+    local version="${pkgver}_${pkgrel}"
+    local module_dir="$pkgdir/usr/src/ws73e-$version"
+    local firmware_dir="$pkgdir/usr/lib/firmware/ws73e"
+    local image
+
+    install -d "$module_dir" "$firmware_dir"
+    install -m644 Makefile build.sh ws73e.h ws73e-main.c ws73e-boot.c "$module_dir/"
+    sed "s/@VERSION@/$version/" dkms.conf > "$module_dir/dkms.conf"
+    for image in ws73.bin wifi_cali.bin btc_cali.bin; do
+        bsdtar -xOf "$_sdk" "firmware/e/$image" > "$firmware_dir/$image" || return 1
+    done
+}
