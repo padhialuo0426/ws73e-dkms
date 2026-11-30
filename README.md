@@ -20,11 +20,32 @@ git apply --check patch/ws73e-linux-5.10.patch && git apply patch/ws73e-linux-5.
 
 ## 安装 WS73E 固件
 
-模块由本仓库的两个 C 文件编译。设备启动时需要 WS73 Linux SDK 1.10.113 中的三个固件文件。以下命令从安信可发布包校验并提取这三个文件，在仓库根目录运行：
+本仓库随附 WS73 Linux SDK 1.10.113 中驱动需要的三个固件。克隆仓库后，可离线校验并安装。在仓库根目录执行以下命令，校验全部通过后才会安装：
 
 ```sh
 (
     set -eu
+    cd firmware/ws73e
+    sha256sum -c SHA256SUMS
+    sudo install -d /lib/firmware/ws73e
+    sudo install -m644 ws73.bin wifi_cali.bin btc_cali.bin /lib/firmware/ws73e/
+)
+```
+
+| 固件文件 | SHA-256 |
+| --- | --- |
+| [ws73.bin](firmware/ws73e/ws73.bin) | `7fe985457cffab011c49ecef2d5e973c63b5d0bde29eaeeeec54fb5be3e4a633` |
+| [wifi_cali.bin](firmware/ws73e/wifi_cali.bin) | `c22a77c7323bea46ed8e6c10f105a3a4f3168a40888b3361324aeee3fcab73b4` |
+| [btc_cali.bin](firmware/ws73e/btc_cali.bin) | `93a2d1a944a762c47ac11932f3dc32dc3cf77959cc5e0e2038cc97b027e8cb0c` |
+
+### 从上游下载并校验
+
+也可从安信可下载同一版本的 SDK。从仓库根目录执行以下命令，先校验完整发布包，再用仓库的 [SHA256SUMS](firmware/ws73e/SHA256SUMS) 核对提取出的固件，最后安装：
+
+```sh
+(
+    set -eu
+    sums="$PWD/firmware/ws73e/SHA256SUMS"
     sdk=ws73_sdk_linux_WS73_1.10.113.tar.gz
     if [ ! -f "$sdk" ]; then
         curl -fL -o "$sdk" "https://aithinker-static.oss-cn-shenzhen.aliyuncs.com/docs/Public%20Document%20Center/NearLink/ai-ws1/Support/$sdk"
@@ -33,6 +54,7 @@ git apply --check patch/ws73e-linux-5.10.patch && git apply patch/ws73e-linux-5.
     tmp=$(mktemp -d)
     trap 'rm -rf -- "$tmp"' EXIT
     tar -xzf "$sdk" -C "$tmp" firmware/e/ws73.bin firmware/e/wifi_cali.bin firmware/e/btc_cali.bin
+    (cd "$tmp/firmware/e" && sha256sum -c "$sums")
     sudo install -d /lib/firmware/ws73e
     sudo install -m644 "$tmp"/firmware/e/*.bin /lib/firmware/ws73e/
 )
@@ -83,4 +105,4 @@ sudo bash test/test-ws73e-connected-matrix.sh >"logs/matrix-$(date +%Y%m%d-%H%M%
 
 ## 许可证
 
-本仓库的驱动和测试代码采用 [GNU GPL 2.0 only](LICENSE)。WS73 SDK 固件由上游单独提供，其许可条款由固件提供方规定。
+本仓库的驱动和测试代码采用 [GNU GPL 2.0 only](LICENSE)。随仓库分发的 WS73 SDK 固件适用固件提供方的许可条款。
