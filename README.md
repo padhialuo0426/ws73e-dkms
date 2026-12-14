@@ -65,7 +65,7 @@ git apply --check patch/ws73e-linux-5.10.patch && git apply patch/ws73e-linux-5.
 首次安装时，从已为目标内核准备好的仓库根目录执行：
 
 ```sh
-version=1.10.113_8
+version=1.10.113_9
 sudo install -d "/usr/src/ws73e-$version"
 sudo install -m644 Makefile build.sh dkms.conf ws73e.h ws73e-main.c ws73e-boot.c "/usr/src/ws73e-$version/"
 sudo dkms add -m ws73e -v "$version"
