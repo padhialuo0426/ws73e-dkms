@@ -1,10 +1,32 @@
 # WS73E USB 驱动
 
-`ws73e` 为 USB ID 为 `ffff:3733` 的 WS73E 模组提供蓝牙低功耗（BLE）和星闪低功耗（SLE）接口。每插入一块模组，驱动就注册一个蓝牙控制器 `hciX` 和一个星闪字符设备 `/dev/hwsleN`。拔出时只注销对应模组。两套编号独立分配，可以通过同一 USB 接口下的 sysfs 节点确认对应关系。
+本项目为 USB ID 为 `ffff:3733` 的 WS73E 模组提供蓝牙低功耗（BLE）和星闪低功耗（SLE）接口。Windows 应用通过 WinUSB 用户态库访问模组，Linux 使用 [DKMS 内核模块](#通过-dkms-安装驱动)。
 
-Windows 10 x64 用户可使用 [WinUSB 驱动和双协议测试工具](windows/README.md)。下文介绍 Linux 驱动。
+## 在 Windows x64 上构建
 
-## 内核兼容性
+在 Windows 10 x64 的 PowerShell 中进入仓库根目录，运行构建脚本。编译时无需管理员权限或连接模组。
+
+```powershell
+.\windows\build.cmd
+Get-Item .\windows\Ws73eUsb.dll, .\windows\ws73e.exe
+```
+
+[构建脚本](windows/build.cmd) 调用 .NET Framework 4.x 的 64 位 C# 编译器。构建成功后，`windows` 目录中会生成用户态驱动库 `Ws73eUsb.dll` 和测试工具 `ws73e.exe`。
+
+首次安装时，插入至少一根 WS73E，关闭正在使用它的程序。以管理员身份打开 **64 位 Windows PowerShell**，在仓库根目录运行以下命令。
+
+```powershell
+.\windows\install.ps1
+.\windows\ws73e.exe list
+```
+
+安装脚本绑定微软签名的 WinUSB 驱动，加载 [仓库固件](firmware/ws73e/) 并执行自检。确认 `list` 显示的设备数与插入数量一致，且每根棒都显示 `runtime`。应用通过 DLL 选择设备，Windows 蓝牙设置无法直接选择这些模组。固件部署、双棒互通和压力测试见 [Windows 使用说明](windows/README.md)。
+
+## 在 Linux 上构建和安装
+
+每插入一块模组，Linux 驱动就注册一个蓝牙控制器 `hciX` 和一个星闪字符设备 `/dev/hwsleN`。拔出时只注销对应模组。两套编号独立分配，可以通过同一 USB 接口下的 sysfs 节点确认对应关系。
+
+### 内核兼容性
 
 | 已验证的平台 | 内核 | 源码准备 |
 | --- | --- | --- |
@@ -20,7 +42,7 @@ Windows 10 x64 用户可使用 [WinUSB 驱动和双协议测试工具](windows/R
 git apply --check patch/ws73e-linux-5.10.patch && git apply patch/ws73e-linux-5.10.patch
 ```
 
-## 安装 WS73E 固件
+### 安装 WS73E 固件
 
 本仓库随附 WS73 Linux SDK 1.10.113 中驱动需要的三个固件。克隆仓库后，可离线校验并安装。在仓库根目录执行以下命令，校验全部通过后才会安装：
 
@@ -40,7 +62,7 @@ git apply --check patch/ws73e-linux-5.10.patch && git apply patch/ws73e-linux-5.
 | [wifi_cali.bin](firmware/ws73e/wifi_cali.bin) | `c22a77c7323bea46ed8e6c10f105a3a4f3168a40888b3361324aeee3fcab73b4` |
 | [btc_cali.bin](firmware/ws73e/btc_cali.bin) | `93a2d1a944a762c47ac11932f3dc32dc3cf77959cc5e0e2038cc97b027e8cb0c` |
 
-### 从上游下载并校验
+#### 从上游下载并校验
 
 也可从安信可下载同一版本的 SDK。从仓库根目录执行以下命令，先校验完整发布包，再用仓库的 [SHA256SUMS](firmware/ws73e/SHA256SUMS) 核对提取出的固件，最后安装：
 
@@ -62,7 +84,7 @@ git apply --check patch/ws73e-linux-5.10.patch && git apply patch/ws73e-linux-5.
 )
 ```
 
-## 通过 DKMS 安装驱动
+### 通过 DKMS 安装驱动
 
 首次安装时，从已为目标内核准备好的仓库根目录执行：
 
@@ -88,7 +110,7 @@ for iface in /sys/bus/usb/drivers/ws73e/*:1.0; do
 done
 ```
 
-## 硬件测试
+### 硬件测试
 
 测试脚本位于 [test/](test/)。从仓库根目录执行：
 

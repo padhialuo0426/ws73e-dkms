@@ -4,17 +4,31 @@
 
 Windows 10 原生蓝牙栈支持一个本地控制器，微软的硬件指南要求本地控制器同时支持 BR 和 LE。两根受测 WS73E 的 HCI Read Local Supported Features（`0x1003`）均返回 `00 00 00 00 60 00 00 00`，即仅支持 LE。因此本实现通过 WinUSB 使用 BLE 和星闪，系统蓝牙设置和 WinRT Bluetooth API 无法直接选择这两根棒。[微软蓝牙 FAQ](https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/bluetooth-faq) · [Windows 10 蓝牙硬件要求](https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/bluetooth#hardware)
 
-## 安装和验证
+## 从源码构建
 
-在 64 位 Windows PowerShell 中以管理员身份进入本目录。使用 Windows 自带的 .NET Framework 4.x 编译器。固件取自仓库的 `../firmware/ws73e/`，也可以把该目录里的三个 bin 文件和程序放在一起。若 VMware 询问 USB 归属，ROM 和固件启动后的设备都要连接到 Windows 主机。
+以下命令都在仓库的 `windows` 目录中执行。构建只需要 64 位 Windows 和 .NET Framework 4.x 自带的 C# 编译器。用普通权限打开 Windows PowerShell，检查编译器路径并运行 [build.cmd](build.cmd)。
 
 ```powershell
+Test-Path "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 .\build.cmd
+if ($LASTEXITCODE -ne 0) { throw "WS73E build failed" }
+Get-Item .\Ws73eUsb.dll, .\ws73e.exe
+```
+
+`Test-Path` 应返回 `True`。若返回 `False`，请检查 64 位 .NET Framework 4.x 安装。脚本先编译 `Ws73eUsb.dll`，再引用该库生成 `ws73e.exe`。两个文件均为 x64，运行时放在同一目录。
+
+如果保留仓库目录结构，程序从 [../firmware/ws73e/](../firmware/ws73e/) 加载固件。单独部署时，将 `ws73.bin`、`wifi_cali.bin`、`btc_cali.bin` 一起复制到 EXE 所在目录。首次安装还要带上同目录的 [install.ps1](install.ps1) 和 [Bind.cs](Bind.cs)。
+
+## 安装和验证
+
+插入至少一根 WS73E，以管理员身份打开 **64 位 Windows PowerShell**，进入仓库的 `windows` 目录。若 VMware 询问 USB 归属，ROM 和固件启动后的设备都要连接到 Windows 主机。
+
+```powershell
 .\install.ps1
 .\ws73e.exe list
-.\ws73e.exe pair 0 1
-.\ws73e.exe pair 1 0
 ```
+
+确认每根棒都显示 `runtime`。若显示 `WS73E count: 0`，请检查设备是否已插入并由 Windows 主机接管。
 
 安装脚本仅为当前已连接、没有驱动且匹配 WS73E 标识和接口的设备选择系统的 `winusb.inf`。它随后调用 `boot` 并等待设备重新枚举，必要时给运行态设备绑定 WinUSB，最后执行 `probe`。此过程会复位两种无线控制器，先退出使用这些棒的其他程序。若启动时 USB 被虚拟机接管，释放设备后重新执行安装脚本。
 
@@ -28,6 +42,13 @@ Windows 10 原生蓝牙栈支持一个本地控制器，微软的硬件指南要
 | `pair [服务端编号 客户端编号]` | 依次运行星闪和 BLE 双棒建链、写入和读取测试，默认用 0 和 1 |
 | `sle` 或 `ble` | 只测试指定协议，编号参数同上 |
 | `coex [--ble-first] [服务端编号 客户端编号]` | 默认先建立星闪连接。加 `--ble-first` 先建立 BLE 连接。两条连接保持期间交替校验双向数据 |
+
+接入两根棒且 `list` 显示编号 0 和 1 后，运行以下命令，交换客户端和服务端角色。每次应看到 `SLE SSAP PASS` 和 `BLE GATT PASS`。
+
+```powershell
+.\ws73e.exe pair 0 1
+.\ws73e.exe pair 1 0
+```
 
 `pair` 使用未加密的测试连接。SLE 交换 SSAP 信息、写入和读回两个独立的 16 字节随机值。BLE 使用临时静态随机地址，通过 ATT 进行 GATT 服务及特征发现，双向各校验 18 字节。测试完成后复位并关闭控制器。命令成功返回 0。
 
