@@ -13,7 +13,7 @@
  #include <net/bluetooth/bluetooth.h>
  #include <net/bluetooth/hci_core.h>
  
-@@ -259,6 +264,30 @@
+@@ -372,6 +377,30 @@
  	return ret;
  }
  
@@ -44,7 +44,7 @@
  static void ws73e_rx_hci(struct ws73e *ws, const u8 *data, size_t len)
  {
  	struct hci_dev *hdev = READ_ONCE(ws->hdev);
-@@ -290,12 +319,8 @@
+@@ -403,12 +432,8 @@
  		return;
  	skb_put_data(skb, data, len);
  	hci_skb_pkt_type(skb) = type;
@@ -59,26 +59,27 @@
  	hdev->stat.byte_rx += len;
  	hci_recv_frame(hdev, skb);
  }
-@@ -442,9 +467,16 @@
+@@ -590,9 +615,16 @@
  static int ws73e_hci_setup(struct hci_dev *hdev)
  {
  	struct ws73e *ws = hci_get_drvdata(hdev);
-+	struct sk_buff *rsp;
-+	int ret;
- 
+-
 -	return __hci_cmd_sync_status(hdev, 0xfc32, sizeof(ws->address),
 -				     &ws->address, HCI_INIT_TIMEOUT);
++	struct sk_buff *rsp;
++	int ret;
++
 +	rsp = __hci_cmd_sync(hdev, 0xfc32, sizeof(ws->address),
 +			     &ws->address, HCI_INIT_TIMEOUT);
 +	if (IS_ERR(rsp))
 +		return PTR_ERR(rsp);
-+	ret = rsp->len && rsp->data[0] ? -EIO : 0;
++	ret = !rsp->len ? -EPROTO : (rsp->data[0] ? -EIO : 0);
 +	kfree_skb(rsp);
 +	return ret;
  }
  
- static int ws73e_sle_open(struct inode *inode, struct file *file)
-@@ -629,9 +661,6 @@
+ static int ws73e_sle_fw_close(struct ws73e *ws)
+@@ -859,9 +891,6 @@
  	hdev->setup = ws73e_hci_setup;
  	hdev->send = ws73e_hci_send;
  	hci_set_drvdata(hdev, ws);

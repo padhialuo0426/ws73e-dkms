@@ -2,6 +2,7 @@
 /* WS73 E ROM protocol and RAM layout from WS73 Linux SDK 1.10.113. */
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 
 #include "ws73e.h"
@@ -25,8 +26,8 @@ static int ws73e_rom_write(struct ws73e_rom *rom, const void *data, size_t len)
 	if (READ_ONCE(*rom->disconnected))
 		return -ENODEV;
 	memcpy(rom->buffer, data, len);
-	ret = usb_bulk_msg(rom->usb, rom->out, rom->buffer, len, &actual,
-			   WS73E_ROM_TIMEOUT_MS);
+	ret = ws73e_bulk_msg(rom->usb, rom->disconnected, rom->out, rom->buffer, len,
+			     &actual, WS73E_ROM_TIMEOUT_MS);
 	return ret ?: (actual == len ? 0 : -EIO);
 }
 
@@ -39,8 +40,8 @@ static int ws73e_rom_exchange(struct ws73e_rom *rom, const void *data,
 	ret = ws73e_rom_write(rom, data, len);
 	if (ret)
 		return ret;
-	ret = usb_bulk_msg(rom->usb, rom->in, rom->buffer, 512, &actual,
-			   WS73E_ROM_TIMEOUT_MS);
+	ret = ws73e_bulk_msg(rom->usb, rom->disconnected, rom->in, rom->buffer, 512,
+			     &actual, WS73E_ROM_TIMEOUT_MS);
 	if (ret)
 		return ret;
 	return actual >= size && !memcmp(rom->buffer, expected, size) ? 0 : -EPROTO;
@@ -141,10 +142,8 @@ int ws73e_boot(struct usb_interface *intf, unsigned int in, unsigned int out,
 	}
 	/* QUIT causes the ROM interface to disappear and firmware to enumerate. */
 	ret = ws73e_rom_write(&rom, "QUIT ", 5);
-	if (!ret || ret == -ENODEV || ret == -ESHUTDOWN) {
+	if (!ret)
 		dev_info(&intf->dev, "firmware transferred, waiting for USB enumeration\n");
-		ret = 0;
-	}
 out:
 	kfree(rom.buffer);
 	return ret;

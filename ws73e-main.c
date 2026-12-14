@@ -21,7 +21,14 @@
 #define WS73E_USB_HEADER 12
 #define WS73E_HCC_SLOTS 24
 #define WS73E_TX_LIMIT 128
+#define WS73E_SLE_RX_LIMIT 512
 #define WS73E_XFER_TIMEOUT 800
+#define WS73E_SLE_RESET_TIMEOUT 1600
+#define WS73E_DLI_HEADER 5
+#define WS73E_DLI_COMMAND 0xa1
+#define WS73E_DLI_EVENT 0xa2
+#define WS73E_DLI_CMD_COMPLETE 0x0002
+#define WS73E_DLI_RESET 0x0408
 
 enum ws73e_queue {
 	WS73E_BLE = 7,
@@ -52,17 +59,39 @@ struct ws73e {
 	u8 in, out, reg_in, reg_out, intr;
 	u16 out_maxpacket;
 	bool boot, dead, hci_registered, sle_registered, configured;
-	struct mutex tx_mutex, radio_mutex;
+	/* Lock order: radio_mutex -> tx_mutex -> sle_rx.lock.
+	 * sle_rx_mutex nests only sle_rx.lock, and RX takes no mutex.
+	 */
+	struct mutex tx_mutex, radio_mutex, sle_rx_mutex;
 	wait_queue_head_t events;
 	unsigned long actions;
 	struct sk_buff_head ble_tx, sle_rx;
-	atomic_t sle_open;
+	bool sle_needs_close;	/* radio_mutex */
+	bool sle_dirty;		/* tx_mutex: commands newer than the last reset */
+	bool sle_open;		/* sle_rx.lock: userspace RX enabled */
+	int sle_reset_status;	/* sle_rx.lock: -EINPROGRESS until DLI completion */
 	u32 sequence;
 	int queue;
 	bdaddr_t address;
 };
 
 static DEFINE_IDA(ws73e_ids);
+
+static const u8 ws73e_sle_reset[] = {
+	WS73E_DLI_COMMAND, WS73E_DLI_RESET & 0xff, WS73E_DLI_RESET >> 8, 0, 0,
+};
+
+static void ws73e_sle_set_rx(struct ws73e *ws, bool open)
+{
+	struct sk_buff_head purge;
+
+	__skb_queue_head_init(&purge);
+	spin_lock_irq(&ws->sle_rx.lock);
+	ws->sle_open = open && !READ_ONCE(ws->dead);
+	skb_queue_splice_init(&ws->sle_rx, &purge);
+	spin_unlock_irq(&ws->sle_rx.lock);
+	__skb_queue_purge(&purge);
+}
 
 static void ws73e_release(struct kref *ref)
 {
@@ -76,23 +105,57 @@ static void ws73e_release(struct kref *ref)
 	kfree(ws);
 }
 
-static int ws73e_bulk_out(struct ws73e *ws, u8 ep, const void *data, size_t size)
+int ws73e_bulk_msg(struct usb_device *usb, const bool *dead, unsigned int pipe,
+		  void *buffer, int len, int *actual, int timeout)
+{
+	const char *direction = usb_pipein(pipe) ? "IN" : "OUT";
+	int ret, clear;
+
+	if (READ_ONCE(*dead))
+		return -ENODEV;
+	ret = usb_bulk_msg(usb, pipe, buffer, len, actual, timeout);
+	if (READ_ONCE(*dead) || ret == -ENODEV || ret == -ESHUTDOWN)
+		return ret;
+	if (ret == -EPIPE) {
+		/* Leave replay to the caller: an OUT transfer may have reached firmware. */
+		clear = usb_clear_halt(usb, pipe);
+		dev_warn_ratelimited(&usb->dev, "bulk %s ep %u stalled, clear halt: %d\n",
+				     direction, usb_pipeendpoint(pipe), clear);
+	} else if (ret && ret != -ETIMEDOUT) {
+		dev_warn_ratelimited(&usb->dev, "bulk %s ep %u failed: %d\n",
+				     direction, usb_pipeendpoint(pipe), ret);
+	}
+	return ret;
+}
+
+static int ws73e_bulk_out(struct ws73e *ws, u8 ep, void *buffer, size_t size)
 {
 	unsigned int pipe = usb_sndbulkpipe(ws->usb, ep);
 	int actual, ret;
-	u8 *buffer;
 
-	if (READ_ONCE(ws->dead))
-		return -ENODEV;
+	ret = ws73e_bulk_msg(ws->usb, &ws->dead, pipe, buffer, size, &actual, WS73E_XFER_TIMEOUT);
+	if (!ret && actual != size) {
+		dev_warn_ratelimited(&ws->usb->dev, "short bulk OUT ep %u: %d of %zu bytes\n",
+				     ep, actual, size);
+		ret = -EIO;
+	}
+	/* USB runtime bulk frames of an exact packet multiple need a delimiter. */
+	if (!ret && ep == ws->out && !(size % ws->out_maxpacket))
+		ret = ws73e_bulk_msg(ws->usb, &ws->dead, pipe, buffer, 0, &actual,
+				     WS73E_XFER_TIMEOUT);
+	return ret;
+}
+
+/* Buffers built on the stack must be copied before submitting them to USB. */
+static int ws73e_bulk_out_copy(struct ws73e *ws, u8 ep, const void *data, size_t size)
+{
+	void *buffer;
+	int ret;
+
 	buffer = kmemdup(data, size, GFP_KERNEL);
 	if (!buffer)
 		return -ENOMEM;
-	ret = usb_bulk_msg(ws->usb, pipe, buffer, size, &actual, WS73E_XFER_TIMEOUT);
-	if (!ret && actual != size)
-		ret = -EIO;
-	/* USB runtime bulk frames of an exact packet multiple need a delimiter. */
-	if (!ret && ep == ws->out && !(size % ws->out_maxpacket))
-		ret = usb_bulk_msg(ws->usb, pipe, buffer, 0, &actual, WS73E_XFER_TIMEOUT);
+	ret = ws73e_bulk_out(ws, ep, buffer, size);
 	kfree(buffer);
 	return ret;
 }
@@ -105,20 +168,46 @@ static int ws73e_descriptor(struct ws73e *ws, u32 type, u8 queue)
 	put_unaligned_le32(ws->sequence++, frame + 8);
 	put_unaligned_le32(type, frame + WS73E_USB_HEADER);
 	frame[16] = queue;
-	return ws73e_bulk_out(ws, ws->out, frame, sizeof(frame));
+	return ws73e_bulk_out_copy(ws, ws->out, frame, sizeof(frame));
 }
 
-static int ws73e_send(struct ws73e *ws, u8 queue, u8 type, const void *data, u16 len)
+static int ws73e_wait_sle_reset(struct ws73e *ws)
+{
+	lockdep_assert_held(&ws->tx_mutex);
+
+	if (!wait_event_timeout(ws->events, READ_ONCE(ws->dead) ||
+				 READ_ONCE(ws->sle_reset_status) != -EINPROGRESS,
+				 msecs_to_jiffies(WS73E_SLE_RESET_TIMEOUT)))
+		return -ETIMEDOUT;
+	return READ_ONCE(ws->dead) ? -ENODEV : READ_ONCE(ws->sle_reset_status);
+}
+
+static int ws73e_send_locked(struct ws73e *ws, u8 queue, u8 type, const void *data, u16 len)
 {
 	size_t size = WS73E_OUT_HEADER + max_t(size_t, 64, ALIGN(len + WS73E_HCC_HEADER, 8));
+	bool command = queue == WS73E_SLE && len >= WS73E_DLI_HEADER &&
+		       *(const u8 *)data == WS73E_DLI_COMMAND;
+	bool reset = command && len == sizeof(ws73e_sle_reset) &&
+		     !memcmp(data, ws73e_sle_reset, len);
 	u8 *frame;
-	int ret = 0;
+	int ret;
+
+	lockdep_assert_held(&ws->tx_mutex);
+
+	if (READ_ONCE(ws->dead))
+		return -ENODEV;
+	/* A reset event carries only the opcode. Keep at most one reset in flight. */
+	if (reset && READ_ONCE(ws->sle_reset_status) == -EINPROGRESS) {
+		ret = ws73e_wait_sle_reset(ws);
+		if (ret == -ETIMEDOUT || ret == -ENODEV)
+			return ret;
+	}
 
 	frame = kzalloc(size, GFP_KERNEL);
 	if (!frame)
 		return -ENOMEM;
-	mutex_lock(&ws->tx_mutex);
 	if (ws->queue != queue) {
+		ws->queue = -1;
 		ret = ws73e_descriptor(ws, 1, queue); /* Switch queue */
 		if (!ret)
 			ret = ws73e_descriptor(ws, 0, 0); /* Reset aggregation */
@@ -133,12 +222,30 @@ static int ws73e_send(struct ws73e *ws, u8 queue, u8 type, const void *data, u16
 	put_unaligned_le16(queue == WS73E_BLE || queue == WS73E_SLE ? len : len + WS73E_HCC_HEADER,
 			   frame + WS73E_OUT_HEADER + 2);
 	memcpy(frame + WS73E_OUT_HEADER + WS73E_HCC_HEADER, data, len);
+	if (command) {
+		ws->sle_dirty = !reset;
+		if (reset) {
+			/* Arm before submission. RX can complete even before Bulk OUT returns. */
+			spin_lock_irq(&ws->sle_rx.lock);
+			WRITE_ONCE(ws->sle_reset_status, -EINPROGRESS);
+			spin_unlock_irq(&ws->sle_rx.lock);
+		}
+	}
 	ret = ws73e_bulk_out(ws, ws->out, frame, size);
 	if (ret)
 		ws->queue = -1;
 out:
-	mutex_unlock(&ws->tx_mutex);
 	kfree(frame);
+	return ret;
+}
+
+static int ws73e_send(struct ws73e *ws, u8 queue, u8 type, const void *data, u16 len)
+{
+	int ret;
+
+	mutex_lock(&ws->tx_mutex);
+	ret = ws73e_send_locked(ws, queue, type, data, len);
+	mutex_unlock(&ws->tx_mutex);
 	return ret;
 }
 
@@ -151,10 +258,10 @@ static int ws73e_read_register(struct ws73e *ws, u16 reg, u32 *value)
 	reply = kmalloc(sizeof(*reply), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
-	ret = ws73e_bulk_out(ws, ws->reg_out, setup, sizeof(setup));
+	ret = ws73e_bulk_out_copy(ws, ws->reg_out, setup, sizeof(setup));
 	if (!ret) {
-		ret = usb_bulk_msg(ws->usb, usb_rcvbulkpipe(ws->usb, ws->reg_in), reply,
-				   sizeof(*reply), &actual, WS73E_XFER_TIMEOUT);
+		ret = ws73e_bulk_msg(ws->usb, &ws->dead, usb_rcvbulkpipe(ws->usb, ws->reg_in),
+				     reply, sizeof(*reply), &actual, WS73E_XFER_TIMEOUT);
 		if (!ret && actual != sizeof(*reply))
 			ret = -EIO;
 		if (!ret)
@@ -170,10 +277,10 @@ static int ws73e_write_register(struct ws73e *ws, u16 reg, u32 value)
 	__le32 data = cpu_to_le32(value);
 	int ret;
 
-	ret = ws73e_bulk_out(ws, ws->reg_out, setup, sizeof(setup));
+	ret = ws73e_bulk_out_copy(ws, ws->reg_out, setup, sizeof(setup));
 	if (ret)
 		return ret;
-	return ws73e_bulk_out(ws, ws->reg_out, &data, sizeof(data));
+	return ws73e_bulk_out_copy(ws, ws->reg_out, &data, sizeof(data));
 }
 
 static int ws73e_efuse_byte(struct ws73e *ws, u8 address, u8 *byte)
@@ -233,28 +340,34 @@ copy:
 		ws->address.b[i] = mac[ETH_ALEN - 1 - i];
 }
 
-static int ws73e_action(struct ws73e *ws, enum ws73e_action action)
+static int ws73e_action_locked(struct ws73e *ws, enum ws73e_action action)
 {
 	static const u8 commands[] = { 25, 26, 29, 30 };
 	__le32 command = cpu_to_le32(commands[action]);
 	long timeout;
 	int ret;
 
-	mutex_lock(&ws->radio_mutex);
-	if (READ_ONCE(ws->dead)) {
-		ret = -ENODEV;
-		goto out;
-	}
+	lockdep_assert_held(&ws->radio_mutex);
+
+	if (READ_ONCE(ws->dead))
+		return -ENODEV;
 	clear_bit(action, &ws->actions);
 	ret = usb_control_msg_send(ws->usb, 0, 0, USB_TYPE_CLASS | USB_RECIP_INTERFACE,
 				   0, 0, &command, sizeof(command), WS73E_XFER_TIMEOUT,
 				   GFP_KERNEL);
 	if (ret)
-		goto out;
+		return ret;
 	timeout = wait_event_timeout(ws->events, READ_ONCE(ws->dead) ||
 				     test_bit(action, &ws->actions), msecs_to_jiffies(1600));
-	ret = READ_ONCE(ws->dead) ? -ENODEV : (timeout ? 0 : -ETIMEDOUT);
-out:
+	return READ_ONCE(ws->dead) ? -ENODEV : (timeout ? 0 : -ETIMEDOUT);
+}
+
+static int ws73e_action(struct ws73e *ws, enum ws73e_action action)
+{
+	int ret;
+
+	mutex_lock(&ws->radio_mutex);
+	ret = ws73e_action_locked(ws, action);
 	mutex_unlock(&ws->radio_mutex);
 	return ret;
 }
@@ -300,9 +413,50 @@ static void ws73e_rx_hci(struct ws73e *ws, const u8 *data, size_t len)
 	hci_recv_frame(hdev, skb);
 }
 
+static void ws73e_rx_sle(struct ws73e *ws, const u8 *data, size_t len)
+{
+	bool reset_complete = false, accept, full;
+	struct sk_buff *skb;
+
+	if (!len)
+		return;
+	spin_lock_irq(&ws->sle_rx.lock);
+	if (ws->sle_reset_status == -EINPROGRESS && len >= WS73E_DLI_HEADER + 4 &&
+	    data[0] == WS73E_DLI_EVENT && get_unaligned_le16(data + 1) == WS73E_DLI_CMD_COMPLETE &&
+	    get_unaligned_le16(data + 3) == len - WS73E_DLI_HEADER &&
+	    get_unaligned_le16(data + WS73E_DLI_HEADER) == WS73E_DLI_RESET) {
+		WRITE_ONCE(ws->sle_reset_status, data[WS73E_DLI_HEADER + 3] ? -EIO : 0);
+		reset_complete = true;
+	}
+	accept = ws->sle_open && !READ_ONCE(ws->dead);
+	spin_unlock_irq(&ws->sle_rx.lock);
+	if (reset_complete)
+		wake_up_all(&ws->events);
+	if (!accept)
+		return;
+
+	skb = alloc_skb(len, GFP_KERNEL);
+	if (!skb)
+		return;
+	skb_put_data(skb, data, len);
+	spin_lock_irq(&ws->sle_rx.lock);
+	accept = ws->sle_open && !READ_ONCE(ws->dead);
+	full = ws->sle_rx.qlen >= WS73E_SLE_RX_LIMIT;
+	if (accept && !full)
+		__skb_queue_tail(&ws->sle_rx, skb);
+	spin_unlock_irq(&ws->sle_rx.lock);
+
+	if (accept && !full) {
+		wake_up_interruptible(&ws->events);
+	} else {
+		if (accept)
+			dev_warn_ratelimited(&ws->usb->dev, "dropping SLE RX frame: queue full\n");
+		kfree_skb(skb);
+	}
+}
+
 static void ws73e_rx_payload(struct ws73e *ws, const u8 *p, size_t len)
 {
-	struct sk_buff *skb;
 	u16 tag;
 	u32 event;
 
@@ -311,14 +465,7 @@ static void ws73e_rx_payload(struct ws73e *ws, const u8 *p, size_t len)
 		ws73e_rx_hci(ws, p + WS73E_HCC_HEADER, len);
 		break;
 	case WS73E_SLE:
-		if (!atomic_read(&ws->sle_open) || !len || skb_queue_len(&ws->sle_rx) >= WS73E_TX_LIMIT)
-			break;
-		skb = alloc_skb(len, GFP_KERNEL);
-		if (!skb)
-			break;
-		skb_put_data(skb, p + WS73E_HCC_HEADER, len);
-		skb_queue_tail(&ws->sle_rx, skb);
-		wake_up_interruptible(&ws->events);
+		ws73e_rx_sle(ws, p + WS73E_HCC_HEADER, len);
 		break;
 	case WS73E_BSLE:
 		if (len < 8)
@@ -363,6 +510,7 @@ static void ws73e_rx_packet(struct ws73e *ws, const u8 *buffer, size_t len)
 static int ws73e_reader(void *data)
 {
 	struct ws73e *ws = data;
+	unsigned int pipe = usb_rcvbulkpipe(ws->usb, ws->in);
 	int ret, actual;
 
 	while (!kthread_should_stop()) {
@@ -370,8 +518,8 @@ static int ws73e_reader(void *data)
 			msleep(20);
 			continue;
 		}
-		ret = usb_bulk_msg(ws->usb, usb_rcvbulkpipe(ws->usb, ws->in), ws->rx_buffer,
-				   WS73E_RX_SIZE, &actual, 200);
+		ret = ws73e_bulk_msg(ws->usb, &ws->dead, pipe, ws->rx_buffer,
+				     WS73E_RX_SIZE, &actual, 200);
 		if (!ret)
 			ws73e_rx_packet(ws, ws->rx_buffer, actual);
 		else if (ret != -ETIMEDOUT)
@@ -447,20 +595,57 @@ static int ws73e_hci_setup(struct hci_dev *hdev)
 				     &ws->address, HCI_INIT_TIMEOUT);
 }
 
+static int ws73e_sle_fw_close(struct ws73e *ws)
+{
+	int ret;
+
+	lockdep_assert_held(&ws->tx_mutex);
+
+	ws->queue = -1;
+	ret = ws73e_action_locked(ws, WS73E_SLE_CLOSE);
+	ws73e_sle_set_rx(ws, false);
+	if (ret && !READ_ONCE(ws->dead))
+		dev_warn(&ws->usb->dev, "WS73E_SLE_CLOSE failed: %d\n", ret);
+	return ret;
+}
+
 static int ws73e_sle_open(struct inode *inode, struct file *file)
 {
 	struct ws73e *ws = container_of(file->private_data, struct ws73e, sle);
+	bool open;
 	int ret;
 
-	if (atomic_cmpxchg(&ws->sle_open, 0, 1))
-		return -EBUSY;
-	kref_get(&ws->refs);
-	ret = ws73e_action(ws, WS73E_SLE_OPEN);
-	if (ret) {
-		atomic_set(&ws->sle_open, 0);
-		kref_put(&ws->refs, ws73e_release);
-		return ret;
+	mutex_lock(&ws->radio_mutex);
+	spin_lock_irq(&ws->sle_rx.lock);
+	open = ws->sle_open;
+	spin_unlock_irq(&ws->sle_rx.lock);
+	if (open) {
+		ret = -EBUSY;
+		goto unlock_radio;
 	}
+	mutex_lock(&ws->tx_mutex);
+	ws73e_sle_set_rx(ws, false);
+	if (ws->sle_needs_close) {
+		ret = ws73e_sle_fw_close(ws);
+		if (ret)
+			goto unlock_tx;
+	}
+	/* An acknowledged close fences reset state from the previous session. */
+	ws->sle_dirty = false;
+	spin_lock_irq(&ws->sle_rx.lock);
+	WRITE_ONCE(ws->sle_reset_status, 0);
+	spin_unlock_irq(&ws->sle_rx.lock);
+	ws->queue = -1;
+	ret = ws73e_action_locked(ws, WS73E_SLE_OPEN);
+	ws->sle_needs_close = ret != 0;
+	ws73e_sle_set_rx(ws, !ret);
+unlock_tx:
+	mutex_unlock(&ws->tx_mutex);
+unlock_radio:
+	mutex_unlock(&ws->radio_mutex);
+	if (ret)
+		return ret;
+	kref_get(&ws->refs);
 	file->private_data = ws;
 	return nonseekable_open(inode, file);
 }
@@ -468,19 +653,43 @@ static int ws73e_sle_open(struct inode *inode, struct file *file)
 static int ws73e_sle_close(struct inode *inode, struct file *file)
 {
 	struct ws73e *ws = file->private_data;
+	int reset, ret;
 
-	if (!READ_ONCE(ws->dead))
-		ws73e_action(ws, WS73E_SLE_CLOSE);
-	atomic_set(&ws->sle_open, 0);
-	skb_queue_purge(&ws->sle_rx);
+	mutex_lock(&ws->radio_mutex);
+	mutex_lock(&ws->tx_mutex);
+	ws73e_sle_set_rx(ws, false);
+	reset = ws73e_wait_sle_reset(ws);
+	if (!reset && ws->sle_dirty) {
+		ret = ws73e_send_locked(ws, WS73E_SLE, 0xa0, ws73e_sle_reset,
+					sizeof(ws73e_sle_reset));
+		/* An OUT error can still leave the reset in flight. */
+		reset = ws73e_wait_sle_reset(ws);
+		if (!reset)
+			reset = ret;
+	}
+	if (reset && !READ_ONCE(ws->dead))
+		dev_warn(&ws->usb->dev, "SLE DLI reset before close failed: %d\n", reset);
+	ret = ws73e_sle_fw_close(ws);
+	ws->sle_needs_close = reset || ret;
+	mutex_unlock(&ws->tx_mutex);
+	mutex_unlock(&ws->radio_mutex);
 	kref_put(&ws->refs, ws73e_release);
 	return 0;
+}
+
+static void ws73e_sle_read_unlock(struct ws73e *ws)
+{
+	mutex_unlock(&ws->sle_rx_mutex);
+	/* A nonblocking reader may have seen contention with data queued. */
+	if (!skb_queue_empty_lockless(&ws->sle_rx))
+		wake_up_interruptible(&ws->events);
 }
 
 static ssize_t ws73e_sle_read(struct file *file, char __user *buf, size_t len, loff_t *off)
 {
 	struct ws73e *ws = file->private_data;
-	struct sk_buff *skb;
+	struct sk_buff *skb, *consumed = NULL;
+	bool nonblock = file->f_flags & O_NONBLOCK;
 	int ret;
 
 	if (!len)
@@ -488,27 +697,48 @@ static ssize_t ws73e_sle_read(struct file *file, char __user *buf, size_t len, l
 	for (;;) {
 		if (READ_ONCE(ws->dead))
 			return -ENODEV;
-		skb = skb_dequeue(&ws->sle_rx);
+		if (nonblock) {
+			if (!mutex_trylock(&ws->sle_rx_mutex))
+				return -EAGAIN;
+		} else {
+			ret = mutex_lock_interruptible(&ws->sle_rx_mutex);
+			if (ret)
+				return ret;
+		}
+		spin_lock_irq(&ws->sle_rx.lock);
+		skb = skb_peek(&ws->sle_rx);
+		if (skb && !READ_ONCE(ws->dead))
+			skb_get(skb);
+		else
+			skb = NULL;
+		spin_unlock_irq(&ws->sle_rx.lock);
 		if (skb)
 			break;
-		if (file->f_flags & O_NONBLOCK)
+		ws73e_sle_read_unlock(ws);
+		if (READ_ONCE(ws->dead))
+			return -ENODEV;
+		if (nonblock)
 			return -EAGAIN;
 		ret = wait_event_interruptible(ws->events, READ_ONCE(ws->dead) ||
-					       !skb_queue_empty(&ws->sle_rx));
+					       !skb_queue_empty_lockless(&ws->sle_rx));
 		if (ret)
 			return ret;
 	}
+	/* Keep the head in FIFO order while copying, even if the copy faults. */
 	len = min_t(size_t, len, skb->len);
-	if (copy_to_user(buf, skb->data, len)) {
-		skb_queue_head(&ws->sle_rx, skb);
-		return -EFAULT;
+	len -= copy_to_user(buf, skb->data, len);
+	spin_lock_irq(&ws->sle_rx.lock);
+	/* Disconnect can purge the queue while the reader holds its own reference. */
+	if (len && skb == skb_peek(&ws->sle_rx)) {
+		skb_pull(skb, len);
+		if (!skb->len)
+			consumed = __skb_dequeue(&ws->sle_rx);
 	}
-	skb_pull(skb, len);
-	if (skb->len)
-		skb_queue_head(&ws->sle_rx, skb);
-	else
-		kfree_skb(skb);
-	return len;
+	spin_unlock_irq(&ws->sle_rx.lock);
+	kfree_skb(consumed);
+	kfree_skb(skb);
+	ws73e_sle_read_unlock(ws);
+	return len ? (ssize_t)len : -EFAULT;
 }
 
 static ssize_t ws73e_sle_write(struct file *file, const char __user *buf, size_t len, loff_t *off)
@@ -537,7 +767,7 @@ static __poll_t ws73e_sle_poll(struct file *file, poll_table *wait)
 	poll_wait(file, &ws->events, wait);
 	if (READ_ONCE(ws->dead))
 		return EPOLLHUP | EPOLLERR;
-	if (!skb_queue_empty(&ws->sle_rx))
+	if (!skb_queue_empty_lockless(&ws->sle_rx))
 		mask |= EPOLLIN | EPOLLRDNORM;
 	return mask;
 }
@@ -660,6 +890,7 @@ static void ws73e_stop_runtime(struct ws73e *ws)
 	WRITE_ONCE(ws->dead, true);
 	spin_unlock_irqrestore(&ws->ble_tx.lock, flags);
 	wake_up_all(&ws->events);
+	ws73e_sle_set_rx(ws, false);
 	if (ws->sle_registered) {
 		misc_deregister(&ws->sle);
 		ws->sle_registered = false;
@@ -716,10 +947,10 @@ static int ws73e_probe(struct usb_interface *intf, const struct usb_device_id *i
 	kref_init(&ws->refs);
 	mutex_init(&ws->tx_mutex);
 	mutex_init(&ws->radio_mutex);
+	mutex_init(&ws->sle_rx_mutex);
 	init_waitqueue_head(&ws->events);
 	skb_queue_head_init(&ws->ble_tx);
 	skb_queue_head_init(&ws->sle_rx);
-	atomic_set(&ws->sle_open, 0);
 	INIT_WORK(&ws->start_work, ws73e_start);
 	INIT_WORK(&ws->tx_work, ws73e_ble_tx_work);
 
